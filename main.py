@@ -4,10 +4,13 @@ Reads one case from /input/<id>.in (or MAKEFUN_INPUT_DIR when set) and
 writes one answer per query to /output/<id>.out (or MAKEFUN_OUTPUT_DIR).
 
 Design:
-  * Parse the whole input as bytes -> ints (C-speed split/map).
+  * Parse the whole input as bytes -> ints (C-speed split/map), then
+    bulk-slice the edge triples and query pairs (C-level stepping)
+    instead of indexing the flat list per field.
   * Group queries by source; one Dijkstra per distinct source, stopping
     as soon as every target of that source is settled; repeated (s, t)
-    pairs are answered from the same run.
+    pairs are answered from the same run.  A settled target is claimed
+    with a single dict lookup (pop with default) instead of `in` + pop.
   * Exact integer distances (never float); INF is a plain int.
   * Reset strategy is adaptive: with few sources a fresh dist list per
     source is cheapest (lean inner loop, no bookkeeping); with many
@@ -26,18 +29,24 @@ INF = 1 << 62
 
 
 def _heap_fresh(adj, src, targets, dist, answers):
-    """Lazy-deletion heap Dijkstra; dist is a fresh [INF]*n list."""
+    """Lazy-deletion heap Dijkstra; dist is a fresh [INF]*n list.
+
+    Target hits use a single dict lookup: pop(u, None) both tests
+    membership and removes the entry, instead of `in` + pop.
+    """
     heap = [(0, src)]
     dist[src] = 0
     remaining = len(targets)
     push = heappush
     pop = heappop
+    tpop = targets.pop
     while heap:
         d, u = pop(heap)
         if d != dist[u]:
             continue
-        if u in targets:
-            for i in targets.pop(u):
+        lst = tpop(u, None)
+        if lst is not None:
+            for i in lst:
                 answers[i] = d
             remaining -= 1
             if remaining == 0:
@@ -58,12 +67,14 @@ def _heap_touched(adj, src, targets, dist, touched, answers):
     remaining = len(targets)
     push = heappush
     pop = heappop
+    tpop = targets.pop
     while heap:
         d, u = pop(heap)
         if d != dist[u]:
             continue
-        if u in targets:
-            for i in targets.pop(u):
+        lst = tpop(u, None)
+        if lst is not None:
+            for i in lst:
                 answers[i] = d
             remaining -= 1
             if remaining == 0:
@@ -90,6 +101,7 @@ def _dial_fresh(adj, src, targets, dist, answers, cmax):
     remaining = len(targets)
     queued = 1
     d = 0
+    tpop = targets.pop
     while queued:
         b = buckets[d % nbuckets]
         while b:
@@ -97,8 +109,9 @@ def _dial_fresh(adj, src, targets, dist, answers, cmax):
             queued -= 1
             if dist[u] != d:
                 continue
-            if u in targets:
-                for i in targets.pop(u):
+            lst = tpop(u, None)
+            if lst is not None:
+                for i in lst:
                     answers[i] = d
                 remaining -= 1
                 if remaining == 0:
@@ -121,6 +134,7 @@ def _dial_touched(adj, src, targets, dist, touched, answers, cmax):
     remaining = len(targets)
     queued = 1
     d = 0
+    tpop = targets.pop
     while queued:
         b = buckets[d % nbuckets]
         while b:
@@ -128,8 +142,9 @@ def _dial_touched(adj, src, targets, dist, touched, answers, cmax):
             queued -= 1
             if dist[u] != d:
                 continue
-            if u in targets:
-                for i in targets.pop(u):
+            lst = tpop(u, None)
+            if lst is not None:
+                for i in lst:
                     answers[i] = d
                 remaining -= 1
                 if remaining == 0:
@@ -170,23 +185,21 @@ def solve():
     q = nums[2]
 
     adj = [[] for _ in range(n)]
-    idx = 3
-    maxw = 0
-    for _ in range(m):
-        u = nums[idx]
-        v = nums[idx + 1]
-        w = nums[idx + 2]
-        idx += 3
+    # Bulk-slice the edge triples (C-level stepping) instead of
+    # indexing nums three times per edge; max() is C-level too.
+    e1 = 3 + 3 * m
+    us = nums[3:e1:3]
+    vs = nums[4:e1:3]
+    ws = nums[5:e1:3]
+    maxw = max(ws) if ws else 0
+    for u, v, w in zip(us, vs, ws):
         adj[u].append((v, w))
-        if w > maxw:
-            maxw = w
 
     answers = [-1] * q
     by_src = {}
-    for i in range(q):
-        s = nums[idx]
-        t = nums[idx + 1]
-        idx += 2
+    ss = nums[e1:e1 + 2 * q:2]
+    ts = nums[e1 + 1:e1 + 2 * q:2]
+    for i, (s, t) in enumerate(zip(ss, ts)):
         if s == t:
             answers[i] = 0
         else:
